@@ -800,14 +800,24 @@ class BuildSshCmdTest(unittest.TestCase):
 
 
 class BuildSshGCmdTest(unittest.TestCase):
+    def setUp(self):
+        self._saved = shw.SSH_CONFIG
+        setattr(shw, "SSH_CONFIG", shw._default_ssh_config())  # default: no -F
+
+    def tearDown(self):
+        setattr(shw, "SSH_CONFIG", self._saved)
+
     def make_host(self, **kw):
         base = {"name": "foo", "display": "alice@foo", "target": "foo"}
         base.update(kw)
         return shw.Host(**base)
 
     def test_plain(self):
-        # ssh -G <target>: no -t, no remote command
-        self.assertEqual(shw.build_ssh_g_cmd(self.make_host()), ["ssh", "-G", "foo"])
+        # ssh -G <target>: no -t, no remote command, and no -F for the
+        # default ~/.ssh/config (so the overlay matches a real connect,
+        # which also reads the system /etc/ssh/ssh_config)
+        self.assertEqual(shw.build_ssh_g_cmd(self.make_host()),
+                         ["ssh", "-G", "foo"])
 
     def test_options_port_extra(self):
         h = self.make_host(cmd_port="8022", extra="-o Foo=bar")
@@ -816,6 +826,21 @@ class BuildSshGCmdTest(unittest.TestCase):
         self.assertEqual(cmd[3], "ForwardX11=yes")
         self.assertIn("-p", cmd)
         self.assertEqual(cmd[-1], "foo")  # target is always last
+
+    def test_F_flag_when_config_non_default(self):
+        # $SSH_CONFIG (or demo/tests) points elsewhere: a spawned ssh never
+        # honors $SSH_CONFIG, so pass -F to resolve the file ssh-wiz listed
+        setattr(shw, "SSH_CONFIG", Path("/custom/ssh_config"))
+        h = self.make_host(target="alice@foo", cmd_port="2200")
+        self.assertEqual(
+            shw.build_ssh_g_cmd(h),
+            ["ssh", "-G", "-F", "/custom/ssh_config", "-p", "2200",
+             "alice@foo"],
+        )
+
+    def test_no_F_flag_when_config_is_default(self):
+        setattr(shw, "SSH_CONFIG", shw._default_ssh_config())
+        self.assertNotIn("-F", shw.build_ssh_g_cmd(self.make_host()))
 
 
 class LintConfigTest(TempPathsTestCase):

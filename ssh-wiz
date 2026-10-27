@@ -702,12 +702,31 @@ def build_ssh_cmd(host: Host, options: list | None = None,
 SSH_G_TIMEOUT = 10  # seconds; `ssh -G` never connects, so it is near-instant
 
 
+def _default_ssh_config() -> Path:
+    """The per-user config ssh reads on its own: ~/.ssh/config."""
+    return Path.home() / ".ssh" / "config"
+
+
 def build_ssh_g_cmd(host: Host, options: list | None = None) -> list:
     """`ssh -G <target>` argv: prints the effective configuration for
-    `host` (what ~/.ssh/config resolves to) and exits without connecting.
-    Carries the same -o/-p/extra args a real connection would, so the
-    output matches what enter/^y runs."""
-    return ["ssh", "-G", *_ssh_common_argv(host, options), host.target]
+    `host` and exits without connecting (ssh resolves User/Port/HostName
+    from the config and dumps them, so they appear in the *output*, not on
+    the command line). Carries the same -o/-p/extra args a real connection
+    would, so the result matches what enter/^y runs.
+
+    ssh-wiz may read hosts from a non-default file ($SSH_CONFIG, or the
+    demo/test temp config), but a spawned `ssh` only reads ~/.ssh/config
+    on its own — it does NOT honor $SSH_CONFIG. So when SSH_CONFIG points
+    elsewhere, pass `-F <SSH_CONFIG>` to resolve the very file ssh-wiz
+    listed the host from (otherwise `ssh -G` would show a different
+    user/port than the picker). The default case omits `-F` on purpose:
+    that keeps ssh's normal resolution (~/.ssh/config *and* the system
+    /etc/ssh/ssh_config), so the overlay matches an actual `ssh` connect
+    exactly."""
+    argv = ["ssh", "-G"]
+    if SSH_CONFIG != _default_ssh_config():
+        argv += ["-F", str(SSH_CONFIG)]
+    return [*argv, *_ssh_common_argv(host, options), host.target]
 
 
 @dataclass
@@ -1673,8 +1692,9 @@ def _tui():
 
         def compose(self) -> ComposeResult:
             with Vertical(id="detail-box"):
-                yield Static(f"ssh -G {self._host.display}  (esc closes)",
-                             id="detail-title")
+                yield Static(
+                    f"{self._host.display}  —  effective config (ssh -G)"
+                    "  (esc closes)", id="detail-title")
                 with VerticalScroll(id="detail-scroll"):
                     yield Static("running ssh -G …", id="detail-body")
 

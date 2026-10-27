@@ -45,6 +45,16 @@ All notable changes to this project are documented in this file.
 
 ### Fixed
 
+- Host detail (`^d`): the `ssh -G` probe now resolves the same config file
+  ssh-wiz listed the host from. A spawned `ssh` reads `~/.ssh/config` on its
+  own and does **not** honor `$SSH_CONFIG`, so when that variable (or the
+  demo/test config) pointed elsewhere the overlay showed a different
+  user/port/hostname than the picker. `build_ssh_g_cmd` now passes
+  `-F <SSH_CONFIG>` only when the path differs from the default
+  `~/.ssh/config`; the default case omits `-F` so the overlay still matches a
+  real `ssh` connect exactly (including the system `/etc/ssh/ssh_config`).
+  The overlay title is also a label (`<user@host:port> — effective config`)
+  rather than a fake `ssh -G <display>` command line.
 - File sync (`^s`): the remote panel never showed a file size. The listing runs
   `rsync --list-only -h`, whose size field is rsync's own human form (`11,04K`),
   and `parse_rsync_listing` passed it to `int()` — every remote size silently
