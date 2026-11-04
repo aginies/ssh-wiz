@@ -2152,7 +2152,7 @@ def _tui():
             self.host = host
             self.active = "local"
             self.busy = False
-            self.local_path = str(Path.home())
+            self.local_path = str(Path.cwd())
             self.remote_path = "~"
             self.remote_error: str | None = None
             self._transfer_proc = None
