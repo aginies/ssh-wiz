@@ -1589,7 +1589,7 @@ def _tui():
     global AddHostScreen, OptionsPanel, CmdLine, SSHWiz
     global events, App, ComposeResult, SuspendNotSupported, ModalScreen
     global Screen, Widget, Container, Horizontal, Vertical, VerticalScroll, \
-        ProgressBar, Static, Button, Input, Select
+        Static, Button, Input, Select
     if _TUI:
         return SSHWiz
     from textual import events
@@ -1599,7 +1599,7 @@ def _tui():
     from textual.reactive import Reactive
     from textual.screen import ModalScreen, Screen
     from textual.widget import Widget
-    from textual.widgets import Button, Input, ProgressBar, Select, Static
+    from textual.widgets import Button, Input, Select, Static
 
     def hints_text() -> str:
         """Bottom-bar key hints; ^t is only shown when tmux is installed."""
@@ -2170,12 +2170,6 @@ def _tui():
             background: $panel;
             border: heavy $border;
         }
-        #sync-progress {
-            width: 95%;
-            margin-top: 1;
-            margin-bottom: 1;
-            height: 2;
-        }
         """
 
         def __init__(self, host: Host) -> None:
@@ -2214,10 +2208,6 @@ def _tui():
                 with Vertical(id="right-col"):
                     yield Static(" remote", id="remote-path", classes="pathbar")
                     yield FileList("remote", "remote-list")
-            yield ProgressBar(
-                id="sync-progress", total=0,
-                show_bar=True, show_percentage=True, show_eta=False,
-            )
             yield Static("select files with space · F5 copy↑ · F6 copy↓ · F8 delete · h hidden · ? help",
                          id="sync-status")
             yield Static("", id="sync-help")
@@ -2232,7 +2222,6 @@ def _tui():
             local.focus()
             self._refresh_bars()
             self._refresh_help()
-            self.query_one("#sync-progress", ProgressBar).display = False
             self.app.run_worker(self._load_remote())
             self.app.run_worker(self._probe_remote_rsync())
 
@@ -2420,8 +2409,8 @@ def _tui():
             `dest`. `sources` are already built for the direction (local paths
             for a push, remote_path + '/' + name for a pull). This is the one
             place a transfer is staged: the demo preview, the busy flag, the
-            progress bar, the status line, the rsync >= 3.1 gate and the
-            worker. `arrow` shows the transfer direction in the status line."""
+            status line, the rsync >= 3.1 gate and the worker. `arrow` shows
+            the transfer direction in the status line."""
             if DEMO:
                 cmd = " ".join(build_transfer_cmd(
                     self.host, self.app.enabled_options(), direction,
@@ -2431,7 +2420,6 @@ def _tui():
                 return
             progress = self._progress_enabled()
             self.busy = True
-            self._set_progress(0, len(sources), "transferring…")
             self._update_status(
                 f"⏳ transferring {len(sources)} item(s) {arrow} "
                 f"{self.host.display}:{self.remote_path}…")
@@ -2507,12 +2495,29 @@ def _tui():
 
         def _on_sync_update(self, _message) -> None:
             """UI-thread handler for _SyncUpdate: render the latest state.
-            Throttled to ~4 Hz (the shared state keeps every sample, so a
-            throttled tick just renders a slightly older snapshot)."""
-            now = time.monotonic()
-            if now - getattr(self, "_last_sync_render", 0.0) < self._RENDER_INTERVAL:
+            Throttled to ~4 Hz. A throttled update is deferred to a one-shot
+            timer rather than dropped, so the newest sample still reaches the
+            screen even when rsync then goes quiet (the old code discarded it,
+            which left the status frozen on an older snapshot)."""
+            since = time.monotonic() - getattr(self, "_last_sync_render", 0.0)
+            if since < self._RENDER_INTERVAL:
+                self._sync_render_later(self._RENDER_INTERVAL - since)
                 return
-            self._last_sync_render = now
+            self._render_sync_state()
+
+        def _sync_render_later(self, delay: float) -> None:
+            """Arm at most one deferred render of the newest shared state."""
+            if self._sync_timer is None:
+                self._sync_timer = self.set_timer(delay, self._sync_render_now)
+
+        def _sync_render_now(self) -> None:
+            self._sync_timer = None
+            if self.is_mounted:
+                self._render_sync_state()
+
+        def _render_sync_state(self) -> None:
+            """Render the status box from the shared live-transfer state."""
+            self._last_sync_render = time.monotonic()
             self._render_sync_status(
                 self._sync_items, self._sync_done, self._sync_total,
                 self._sync_state, None, self._sync_counts, self._sync_n_items)
@@ -2640,7 +2645,6 @@ def _tui():
 
         def _render_sync_status(self, items, done, total, state, error,
                                 counts=None, n_items=None) -> None:
-            self._set_progress(done, total, state)
             status = self.query_one("#sync-status", Static)
             t = Text(end="")
             if error:
@@ -2686,20 +2690,6 @@ def _tui():
 
         def _update_status(self, text: str) -> None:
             self.query_one("#sync-status", Static).update(Text(text))
-
-        def _set_progress(self, done: int, total: int, state: str) -> None:
-            """Show and update the transfer progress bar.
-
-            The bar is hidden unless a transfer is in progress (``state`` is
-            ``"transferring…"``) or just finished (``"done"``); otherwise (error or
-            idle) it is hidden so it does not sit empty at the bottom of the screen.
-            """
-            bar = self.query_one("#sync-progress", ProgressBar)
-            if state in ("transferring…", "done"):
-                bar.display = True
-                bar.update(total=total, progress=min(done, total))
-            else:
-                bar.display = False
 
         def _refresh_help(self) -> None:
             """Render the shortcut legend shown at the bottom of the screen."""

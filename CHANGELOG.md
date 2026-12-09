@@ -45,22 +45,22 @@ All notable changes to this project are documented in this file.
 
 ### Fixed
 
-- File sync (`^s`): the progress bar finished at 0% instead of 100%, and the
-  transferred-bytes / speed / ETA readouts stayed empty. `_PROGRESS_RE` only
+- File sync (`^s`): the transfer readout finished at 0% instead of 100%, and the
+  transferred-bytes / speed / ETA figures stayed empty. `_PROGRESS_RE` only
   accepted a bare size unit (`41.94M`), but `build_transfer_cmd` always passes
   `-h` and rsync's human formatter prints two-character units — `32.8KB`,
   `1.05MB`, `1.53GB` — with a trailing `B` on the no-`-h` raw form (`4,096B`).
   No real progress sample matched, so `parse_progress` returned `None` for
-  every line, `xfr#` never advanced `done`, and the bar sat at zero until the
-  transfer ended. The size and speed units now accept every spelling rsync
+  every line, `xfr#` never advanced `done`, and the readout sat at zero until
+  the transfer ended. The size and speed units now accept every spelling rsync
   prints (including `kB`/`KB` for speed and exabyte), and a new `_rsync_number`
   tells digit grouping from a decimal point by group width rather than by
   locale, so `4,096B` is 4096 bytes while `41,94M` is still 41.94 MB. Verified
   against verbatim rsync 3.5.2 output; the previous tests used `10.00M`, a
-  spelling real rsync never emits, which is why they passed while the bar
+  spelling real rsync never emits, which is why they passed while the readout
   stayed at 0%.
 - File sync (`^s`): transfer progress was not displayed live. The status box
-  and progress bar only updated once rsync exited — on the itemize-only path
+  only updated once rsync exited — on the itemize-only path
   (old rsync without `--info=progress2`, or before the remote version probe
   finished) nothing rendered mid-transfer at all, and on the progress path the
   render was throttled inside the blocking read loop, so updates landed late
@@ -70,6 +70,13 @@ All notable changes to this project are documented in this file.
   the read loop never blocks the UI. The `done/total` counter is also capped at
   `total`, since rsync's `xfr#` counts every item (including directory
   creations) rather than just the selected files.
+- File sync (`^s`): the last progress sample before rsync went quiet could be
+  lost. The ~4 Hz render throttle *discarded* an update that arrived too soon
+  after the previous one instead of deferring it, so when the final chunk was
+  followed by a pause (or by exit) the status box stayed frozen on an older
+  snapshot — the counter and percentage lagged behind the transfer. A
+  throttled update now arms a one-shot timer for the remainder of the interval
+  (at most one pending), so the newest state always reaches the screen.
 - Host detail (`^d`): the `ssh -G` probe now resolves the same config file
   ssh-wiz listed the host from. A spawned `ssh` reads `~/.ssh/config` on its
   own and does **not** honor `$SSH_CONFIG`, so when that variable (or the
@@ -130,6 +137,11 @@ All notable changes to this project are documented in this file.
 
 ### Removed
 
+- File sync (`^s`): the transfer progress bar. It duplicated what the status
+  box already shows live — the `done/total` counter, speed, ETA and percentage
+  — and cost four rows of screen space between the panels and the status box.
+  The status box is now the single transfer readout; nothing else about the
+  rsync pipeline changed.
 - `usage.json` recording: connect timestamps were written on every
   connect but never read by the app (usage-based ranking was dropped
   before 1.3.0, leaving the recording dead). `record_use`/`load_usage`

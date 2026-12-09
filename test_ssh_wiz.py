@@ -2585,10 +2585,10 @@ class FileSyncTuiTest(TempPathsTestCase, unittest.IsolatedAsyncioTestCase):
                 self.assertAlmostEqual(app.screen._speed, 1.0e6, delta=1)
 
     async def test_transfer_shows_progress_before_exit(self):
-        # regression: the status box and progress bar must update while
-        # rsync is still running, not only after it exits. The worker feeds
-        # the screen via a UI-thread timer; this test uses a proc that emits
-        # one chunk then stalls, letting us check mid-transfer state.
+        # regression: the status box must update while rsync is still running,
+        # not only after it exits. The worker feeds the screen via a
+        # UI-thread message; this test uses a proc that emits one chunk then
+        # stalls, letting us check mid-transfer state.
         #
         # The samples are verbatim rsync 3.5.2 output (with -h, which
         # build_transfer_cmd always passes): two-char 'KB'/'MB' units. An
@@ -2611,16 +2611,20 @@ class FileSyncTuiTest(TempPathsTestCase, unittest.IsolatedAsyncioTestCase):
         ).encode()
 
         class _SlowProc:
-            """Rsync proc: yields the mid chunk, stalls until released, then
-            yields the final chunk and EOF. The stall is what lets the test
-            inspect mid-transfer state."""
+            """Rsync proc: yields one chunk per stage, stalling between stages
+            until the test opens the next gate. The stalls let the test inspect
+            the live render at each point (mid-transfer, final sample, exit).
+            """
 
             returncode = None
             stdin = None
 
-            def __init__(self):
+            def __init__(self, chunks):
+                self._chunks = list(chunks)
                 self._stage = 0
-                self._released = asyncio.Event()
+                # stage 0 is delivered immediately; every later stage waits
+                self._gates = [asyncio.Event(),
+                               *[asyncio.Event() for _ in chunks[1:]]]
                 self.stderr = _FakeStream(b"")
 
             @property
@@ -2628,11 +2632,13 @@ class FileSyncTuiTest(TempPathsTestCase, unittest.IsolatedAsyncioTestCase):
                 return self
 
             async def read(self, n=-1):
+                i = self._stage
                 self._stage += 1
-                if self._stage == 1:
-                    return mid_out
-                await self._released.wait()
-                return end_out if self._stage == 2 else b""
+                if i >= len(self._chunks):
+                    return b""
+                if i:
+                    await self._gates[i].wait()
+                return self._chunks[i]
 
             async def __anext__(self):
                 chunk = await self.read()
@@ -2644,16 +2650,16 @@ class FileSyncTuiTest(TempPathsTestCase, unittest.IsolatedAsyncioTestCase):
                 return self
 
             async def wait(self):
-                await self._released.wait()
                 return 0
 
             async def communicate(self):
-                return (mid_out + end_out, b"")
+                return (b"".join(self._chunks), b"")
 
             def kill(self):
-                self._released.set()
+                for g in self._gates:
+                    g.set()
 
-        proc = _SlowProc()
+        proc = _SlowProc([mid_out, end_out, b""])
 
         async def no_probe(self):
             pass
@@ -2681,20 +2687,36 @@ class FileSyncTuiTest(TempPathsTestCase, unittest.IsolatedAsyncioTestCase):
                 await pilot.pause()
                 await pilot.pause()
 
-                # mid-transfer: status box must show the itemize line and
-                # the progress bar must be visible with partial data
+                # mid-transfer: the status box must show the itemize line and
+                # the live counter/percentage
                 status = str(
                     app.screen.query_one("#sync-status", shw.Static).render()
                 )
                 self.assertIn("a.bin", status)
                 self.assertIn("1/2", status)
-                bar = app.screen.query_one("#sync-progress", shw.ProgressBar)
-                self.assertTrue(bar.display)
+                self.assertIn("50%", status)
                 self.assertGreater(app.screen._xfer_bytes, 0)
                 self.assertEqual(app.screen._pct, 50)
 
-                # now release the process (it will exit)
-                proc._released.set()
+                # deliver the final sample *before* rsync exits: the live
+                # status must reach 2/2 and 100%. This is the regression --
+                # the counter is driven by rsync's xfr# field, so a unit
+                # spelling the progress regex does not accept stranded it at
+                # 0/2 and 0% for the whole transfer.
+                proc._gates[1].set()
+                await pilot.pause()
+                await pilot.pause()
+                await pilot.pause()
+                status = str(
+                    app.screen.query_one("#sync-status", shw.Static).render()
+                )
+                self.assertIn("b.bin", status)
+                self.assertIn("2/2", status)
+                self.assertIn("100%", status)
+                self.assertEqual(app.screen._pct, 100)
+
+                # now let rsync exit
+                proc._gates[2].set()
                 await pilot.pause()
                 await pilot.pause()
                 await pilot.pause()
@@ -2703,13 +2725,10 @@ class FileSyncTuiTest(TempPathsTestCase, unittest.IsolatedAsyncioTestCase):
                     app.screen.query_one("#sync-status", shw.Static).render()
                 )
                 self.assertIn("done", status)
-                # regression: the bar must reach 100%, not sit at 0%. It is
-                # driven by rsync's xfr# counter, so a unit spelling the
-                # progress regex does not accept leaves it stranded at zero.
-                bar = app.screen.query_one("#sync-progress", shw.ProgressBar)
-                self.assertEqual(app.screen._pct, 100)
-                self.assertEqual(bar.total, 2)
-                self.assertEqual(bar.progress, 2)
+                # the progress bar is gone: the status box is the only readout
+                self.assertEqual(
+                    len(app.screen.query("ProgressBar")), 0,
+                    "the transfer progress bar should have been removed")
 
     async def test_status_capped_but_counts_complete(self):
         # Thousands of files: the status box keeps only the last
