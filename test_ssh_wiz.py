@@ -816,8 +816,7 @@ class BuildSshGCmdTest(unittest.TestCase):
         # ssh -G <target>: no -t, no remote command, and no -F for the
         # default ~/.ssh/config (so the overlay matches a real connect,
         # which also reads the system /etc/ssh/ssh_config)
-        self.assertEqual(shw.build_ssh_g_cmd(self.make_host()),
-                         ["ssh", "-G", "foo"])
+        self.assertEqual(shw.build_ssh_g_cmd(self.make_host()), ["ssh", "-G", "foo"])
 
     def test_options_port_extra(self):
         h = self.make_host(cmd_port="8022", extra="-o Foo=bar")
@@ -834,8 +833,7 @@ class BuildSshGCmdTest(unittest.TestCase):
         h = self.make_host(target="alice@foo", cmd_port="2200")
         self.assertEqual(
             shw.build_ssh_g_cmd(h),
-            ["ssh", "-G", "-F", "/custom/ssh_config", "-p", "2200",
-             "alice@foo"],
+            ["ssh", "-G", "-F", "/custom/ssh_config", "-p", "2200", "alice@foo"],
         )
 
     def test_no_F_flag_when_config_is_default(self):
@@ -2531,6 +2529,113 @@ class FileSyncTuiTest(TempPathsTestCase, unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(app.screen._xfer_bytes, 20000000)
                 self.assertEqual(app.screen._pct, 100)
                 self.assertAlmostEqual(app.screen._speed, 1.0e6, delta=1)
+
+    async def test_transfer_shows_progress_before_exit(self):
+        # regression: the status box and progress bar must update while
+        # rsync is still running, not only after it exits. The worker feeds
+        # the screen via a UI-thread timer; this test uses a proc that emits
+        # one chunk then stalls, letting us check mid-transfer state.
+        self.write_hosts()
+        app = shw.SSHWiz()
+
+        # first chunk: one itemize line + partial progress2 update
+        mid_out = (
+            ">f+++++++++ a.bin\n"
+            "     10.00M  50%    1.00MB/s    0:00:01 (xfr#1, to-chk=1/2)\r"
+        ).encode()
+
+        class _SlowProc:
+            """Rsync proc: yields one chunk, then stalls until killed."""
+
+            returncode = None
+            stdin = None
+
+            def __init__(self):
+                self._chunks = [mid_out]
+                self._it = iter(self._chunks)
+                self._released = asyncio.Event()
+                self.stderr = _FakeStream(b"")
+
+            @property
+            def stdout(self):
+                return self
+
+            async def read(self, n=-1):
+                try:
+                    return next(self._it)
+                except StopIteration:
+                    await self._released.wait()
+                    return b""
+
+            async def __anext__(self):
+                try:
+                    return next(self._it)
+                except StopIteration:
+                    raise StopAsyncIteration
+
+            def __aiter__(self):
+                return self
+
+            async def wait(self):
+                await self._released.wait()
+                return 0
+
+            async def communicate(self):
+                return (mid_out, b"")
+
+            def kill(self):
+                self._released.set()
+
+        proc = _SlowProc()
+
+        async def no_probe(self):
+            pass
+
+        with (
+            mock.patch.object(
+                shw.asyncio,
+                "create_subprocess_exec",
+                new=mock.AsyncMock(return_value=proc),
+            ),
+            mock.patch.object(shw, "local_rsync_version", return_value=(3, 2, 0)),
+            mock.patch.object(shw.FileSyncScreen, "_probe_remote_rsync", no_probe),
+        ):
+            async with app.run_test(size=(120, 30)) as pilot:
+                await pilot.press("ctrl+s")
+                app.screen.remote_rsync = (3, 2, 0)
+                local = app.screen.query_one("#local-list", shw.FileList)
+                local.entries = [
+                    shw.FileEntry(name="a.bin", path="/tmp/a.bin", selected=True),
+                    shw.FileEntry(name="b.bin", path="/tmp/b.bin", selected=True),
+                ]
+                await pilot.press("f5")
+                # let the worker start, read the first chunk, and the timer tick
+                await pilot.pause()
+                await pilot.pause()
+                await pilot.pause()
+
+                # mid-transfer: status box must show the itemize line and
+                # the progress bar must be visible with partial data
+                status = str(
+                    app.screen.query_one("#sync-status", shw.Static).render()
+                )
+                self.assertIn("a.bin", status)
+                self.assertIn("1/2", status)
+                bar = app.screen.query_one("#sync-progress", shw.ProgressBar)
+                self.assertTrue(bar.display)
+                self.assertGreater(app.screen._xfer_bytes, 0)
+                self.assertEqual(app.screen._pct, 50)
+
+                # now release the process (it will exit)
+                proc._released.set()
+                await pilot.pause()
+                await pilot.pause()
+                await pilot.pause()
+                # after exit: done
+                status = str(
+                    app.screen.query_one("#sync-status", shw.Static).render()
+                )
+                self.assertIn("done", status)
 
     async def test_status_capped_but_counts_complete(self):
         # Thousands of files: the status box keeps only the last

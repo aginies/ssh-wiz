@@ -45,6 +45,17 @@ All notable changes to this project are documented in this file.
 
 ### Fixed
 
+- File sync (`^s`): transfer progress was not displayed live. The status box
+  and progress bar only updated once rsync exited — on the itemize-only path
+  (old rsync without `--info=progress2`, or before the remote version probe
+  finished) nothing rendered mid-transfer at all, and on the progress path the
+  render was throttled inside the blocking read loop, so updates landed late
+  or never while rsync was slow. Rendering now happens on the UI thread: the
+  worker only updates shared render state and posts a coalesced `_SyncUpdate`
+  message (throttled to ~4 Hz), so the status box ticks live for both paths and
+  the read loop never blocks the UI. The `done/total` counter is also capped at
+  `total`, since rsync's `xfr#` counts every item (including directory
+  creations) rather than just the selected files.
 - Host detail (`^d`): the `ssh -G` probe now resolves the same config file
   ssh-wiz listed the host from. A spawned `ssh` reads `~/.ssh/config` on its
   own and does **not** honor `$SSH_CONFIG`, so when that variable (or the

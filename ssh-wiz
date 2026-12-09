@@ -1565,6 +1565,7 @@ def _tui():
     from textual import events
     from textual.app import App, ComposeResult, SuspendNotSupported
     from textual.containers import Container, Horizontal, Vertical, VerticalScroll
+    from textual.message import Message
     from textual.reactive import Reactive
     from textual.screen import ModalScreen, Screen
     from textual.widget import Widget
@@ -2165,6 +2166,14 @@ def _tui():
             self._pct = 0
             self._eta = None
             self._avg_speed = 0.0
+            # live status render state (see _run_sync / _sync_tick)
+            self._sync_timer = None
+            self._sync_state = ""  # "transferring…" | "done" | ""
+            self._sync_done = 0
+            self._sync_total = 0
+            self._sync_items: list = []
+            self._sync_counts = {"f": 0, "d": 0, "=": 0}
+            self._sync_n_items = 0
 
         def compose(self) -> ComposeResult:
             with Container(id="sync-root"):
@@ -2430,39 +2439,87 @@ def _tui():
             self._transfer("down", sources, self.local_path, "←")
 
         # The status box is max-height: 14, so keep only this many itemize
-        # lines for display (older ones are counted, not rendered); live
-        # progress re-renders are throttled to ~4 Hz.
+        # lines for display (older ones are counted, not rendered). Live
+        # re-renders run on the UI thread: the worker only updates the shared
+        # render state and posts _SyncUpdate (coalesced), so the read loop
+        # never blocks the UI and the status box updates while rsync is still
+        # running (throttled to ~4 Hz by _RENDER_INTERVAL).
         _MAX_STATUS_ITEMS = 30
         _RENDER_INTERVAL = 0.25
+
+        class _SyncUpdate(Message):
+            """Posted by the transfer worker after every rsync output chunk:
+            the status box re-renders on the UI thread (see _on_sync_update),
+            never from inside the worker's read loop."""
+
+            bubble = False
+
+            def can_replace(self, message) -> bool:
+                """A newer update supersedes a pending one: the render state
+                is shared on the screen, so the oldest pending post is simply
+                dropped (Textual's queue coalescing)."""
+                return isinstance(message, self.__class__)
+
+        # the nested class's qualname would give the handler the prefix
+        # on_file_sync_screen_…; set it after class creation (the metaclass
+        # overwrites handler_name in __init_subclass__) so _on_sync_update is
+        # found (Textual matches the handler by name on the pump's MRO)
+        _SyncUpdate.handler_name = "on_sync_update"
+
+        def _sync_dirty(self) -> None:
+            """Ask the UI thread to re-render the status box. The worker posts
+            this after every output chunk; Textual coalesces the posts, so a
+            fast rsync can't flood the message queue, and the render happens
+            between message-loop iterations — the worker never blocks the UI
+            and the UI never misses a live update."""
+            if self.is_mounted:
+                self.post_message(self._SyncUpdate())
+
+        def _on_sync_update(self, _message) -> None:
+            """UI-thread handler for _SyncUpdate: render the latest state.
+            Throttled to ~4 Hz (the shared state keeps every sample, so a
+            throttled tick just renders a slightly older snapshot)."""
+            now = time.monotonic()
+            if now - getattr(self, "_last_sync_render", 0.0) < self._RENDER_INTERVAL:
+                return
+            self._last_sync_render = now
+            self._render_sync_status(
+                self._sync_items, self._sync_done, self._sync_total,
+                self._sync_state, None, self._sync_counts, self._sync_n_items)
 
         async def _run_sync(self, cmd: list, total: int, progress: bool,
                             direction: str = "up") -> None:
             done = 0
-            items: list = []  # last _MAX_STATUS_ITEMS itemize lines (display)
-            counts = {"f": 0, "d": 0, "=": 0}  # totals over the whole transfer
-            n_items = 0
+            # Render state lives on the screen (not in locals) so the UI-thread
+            # re-render and the worker share one source of truth.
+            self._sync_state = "transferring…"
+            self._sync_done = 0
+            self._sync_total = total
+            self._sync_items = []  # last _MAX_STATUS_ITEMS itemize lines
+            self._sync_counts = {"f": 0, "d": 0, "=": 0}
+            self._sync_n_items = 0
             self._xfer_bytes = 0
             self._speed = 0.0
             self._pct = 0
             self._eta = None
             self._avg_speed = 0.0
             t0 = time.monotonic()
-            last_render = 0.0
+            self._last_sync_render = 0.0
 
             def feed(segment: str) -> None:
                 """Consume one \n-delimited segment of rsync stdout. With
                 --info=progress2 a segment may hold an itemize line, a progress
                 sample, or both (progress updates are \r-separated and can glue
                 onto the next line), so each \r-part is tried against both."""
-                nonlocal done, n_items, last_render
+                nonlocal done
                 for part in segment.split("\r"):
                     it = parse_itemize(part)
                     if it:
-                        n_items += 1
-                        counts[it[0]] += 1
-                        items.append(it)
-                        if len(items) > self._MAX_STATUS_ITEMS:
-                            items.pop(0)
+                        self._sync_n_items += 1
+                        self._sync_counts[it[0]] += 1
+                        self._sync_items.append(it)
+                        if len(self._sync_items) > self._MAX_STATUS_ITEMS:
+                            self._sync_items.pop(0)
                         if not progress:  # without progress2, -i lines arrive on
                             done += 1     # completion; with it, they arrive on
                                           # start, so xfr# below counts instead
@@ -2476,15 +2533,6 @@ def _tui():
                             self._eta = eta
                             if xfr is not None:
                                 done = xfr
-                            # progress samples arrive continuously; re-rendering
-                            # the status box on every one is O(n^2) over a big
-                            # transfer, so throttle to ~4 Hz
-                            now = time.monotonic()
-                            if now - last_render >= self._RENDER_INTERVAL:
-                                last_render = now
-                                self._render_sync_status(items, done, total,
-                                                         "transferring…", None,
-                                                         counts, n_items)
 
             try:
                 # LC_ALL=C: stable number format in progress samples (some
@@ -2509,6 +2557,11 @@ def _tui():
                     if buf:  # in-progress tail (live \r updates)
                         feed(buf)
                         buf = ""
+                    # Every chunk (itemize line or progress sample) must reach
+                    # the screen while rsync is still running: post a render
+                    # to the UI thread (coalesced) instead of rendering here.
+                    self._sync_done = done
+                    self._sync_dirty()
                 await proc.wait()
                 _err = await err_task  # drain stderr so the pipe can't fill up
             except FileNotFoundError:
@@ -2528,15 +2581,18 @@ def _tui():
             elapsed = time.monotonic() - t0
             if elapsed > 0 and self._xfer_bytes:
                 self._avg_speed = self._xfer_bytes / elapsed
-            if proc.returncode != 0 and not items:
+            if proc.returncode != 0 and not self._sync_items:
                 self._render_sync_status([], 0, 0, None,
                                          "rsync failed on the remote host")
                 self.app.notify("transfer failed — is rsync installed on the "
                                 f"remote host ({self.host.display})?",
                                 title="sync", severity="error")
                 return
-            self._render_sync_status(items, done, total, "done", None,
-                                     counts, n_items)
+            self._sync_state = "done"
+            self._sync_done = done
+            self._render_sync_status(self._sync_items, done, total, "done",
+                                     None, self._sync_counts,
+                                     self._sync_n_items)
             if direction == "down":
                 # refresh the local panel so what just arrived is visible
                 local = self.query_one("#local-list", FileList)
@@ -2578,7 +2634,8 @@ def _tui():
                     t.append(f"  ·  avg {fmt_speed(self._avg_speed)}",
                              style="dim")
             else:
-                t.append(f" ⏳ {state} {done}/{total}…", style="bold cyan")
+                t.append(f" ⏳ {state} {min(done, total)}/{total}…",
+                         style="bold cyan")
                 if self._speed > 0:
                     t.append(f"  ·  {fmt_speed(self._speed)}", style="dim")
                 if self._eta is not None and self._eta > 0:
