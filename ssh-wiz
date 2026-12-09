@@ -928,14 +928,19 @@ def parse_itemize(line: str) -> tuple[str, str] | None:
 
 # One --info=progress2 sample (rsync >= 3.1):
 #   <size>  <pct>%  <speed>  <eta>  [(xfr#N, to-chk=A/B)]
-# The size is either a raw byte count with locale digit grouping
-# ('41,943,040', '42.621.440') or, with -h, a human-readable SI value
-# ('41.94M', '41,94M'). Both decimal separators (',' and '.') are accepted,
-# so the parse is locale-proof (the subprocess also runs with LC_ALL=C).
+# The size and speed units are whatever `human_readable()` prints, which
+# depends on -h (always passed by build_transfer_cmd) and the rsync build:
+#   -h   '32.8KB', '1.05MB', '1.53GB'  / speed '212KB/s', '1.02GB/s'
+#   no-h '4,096B', '1,000,000B'        / speed '967MB/s'
+# Older builds drop the trailing 'B' from the size ('41.94M') and spell the
+# kilobyte speed 'kB/s', so every spelling is accepted. Both digit separators
+# (',' and '.') are handled by _rsync_number, which tells grouping from a
+# decimal point by group width rather than by locale (LC_ALL=C is forced, but
+# the same parser reads --list-only output from an arbitrarily configured host).
 _PROGRESS_RE = re.compile(
-    r"^(\d+(?:[.,]\d+)*)\s*([KMGTPE])?\s+"
+    r"^(\d+(?:[.,]\d+)*)\s*(B|[KMGTPE]?B?)?\s+"
     r"(\d+(?:[.,]\d+)?)\s*%\s+"
-    r"(\d+(?:[.,]\d+)?)\s*(B|kB|MB|GB|TB|PB)/s\s+"
+    r"(\d+(?:[.,]\d+)?)\s*(B|kB|KB|MB|GB|TB|PB|EB)/s\s+"
     r"([^\r(]*?)"                       # eta (rsync: e.g. '45s', '1m 0s')
     r"(?:\(xfr#(\d+), to-chk=\d+/\d+\))?"
     r"\s*$")
@@ -946,17 +951,42 @@ _ETA_MULT = {"s": 1, "m": 60, "h": 3600, "D": 86400, "M": 2592000, "y": 31536000
 _ETA_PAIR_RE = re.compile(r"(\d+(?:[.,]\d+)?)\s*([yMDams])")
 _ETA_COLON_RE = re.compile(r"^\d+(?::\d+)+$")
 
-_HUMAN_MULT = {"": 1, "K": 1000, "M": 10**6, "G": 10**9,
-               "T": 10**12, "P": 10**15}
-_SPEED_MULT = {"B": 1, "kB": 1000, "MB": 10**6, "GB": 10**9,
-               "TB": 10**12, "PB": 10**15}
+# SI decimal (1 MB = 10^6), matching rsync's own -h formatter: a 1048576-byte
+# file prints as '1.05MB', not '1.00M'. Both the bare and B-suffixed spellings
+# are keys because different rsync builds print different ones.
+_HUMAN_MULT = {"": 1, "B": 1,
+               "K": 1000, "KB": 1000,
+               "M": 10**6, "MB": 10**6,
+               "G": 10**9, "GB": 10**9,
+               "T": 10**12, "TB": 10**12,
+               "P": 10**15, "PB": 10**15,
+               "E": 10**18, "EB": 10**18}
+_SPEED_MULT = {"B": 1, "kB": 1000, "KB": 1000, "MB": 10**6, "GB": 10**9,
+               "TB": 10**12, "PB": 10**15, "EB": 10**18}
+
+
+def _rsync_number(raw: str) -> float:
+    """rsync numeric field -> float, telling digit grouping from a decimal.
+
+    rsync groups thousands in threes and writes the fraction with '.', but a
+    host configured for, say, de_DE writes '41,94M'. The separator is therefore
+    read as a decimal point only when its group is not exactly three digits:
+    '4,096' groups to 4096, '1,000,000' to 1000000, '42.621.440' to 42621440,
+    while '41,94' is 41.94 and '1.05MB' is 1.05.
+    """
+    groups = re.split(r"[.,]", raw)
+    if len(groups) == 1:
+        return float(raw)
+    if len(groups[0]) <= 3 and all(len(g) == 3 for g in groups[1:]):
+        return float("".join(groups))          # every group is 3 wide: grouping
+    cut = max(raw.rfind(","), raw.rfind("."))  # else the last one is the point
+    head = raw[:cut].translate({ord(c): None for c in ".,"})
+    return float(f"{head}.{raw[cut + 1:]}")
 
 
 def _parse_rsync_size(raw: str, unit: str | None) -> int:
     """rsync size field -> int bytes (SI units when a suffix is present)."""
-    if unit:
-        return int(float(raw.replace(",", ".")) * _HUMAN_MULT[unit])
-    return int(raw.replace(".", "").replace(",", ""))
+    return int(_rsync_number(raw) * _HUMAN_MULT[unit or ""])
 
 
 def _parse_eta(raw: str) -> float | None:
@@ -985,9 +1015,9 @@ def parse_progress(segment: str):
     if not m:
         return None
     size_raw, unit, pct_raw, speed_raw, speed_unit, eta_raw, xfr = m.groups()
-    return (_parse_rsync_size(size_raw, unit),
+    return (_rsync_number(size_raw) * _HUMAN_MULT[unit or ""],
             int(float(pct_raw.replace(",", "."))),
-            float(speed_raw.replace(",", ".")) * _SPEED_MULT[speed_unit],
+            _rsync_number(speed_raw) * _SPEED_MULT[speed_unit],
             _parse_eta(eta_raw),
             int(xfr) if xfr else None)
 

@@ -45,6 +45,20 @@ All notable changes to this project are documented in this file.
 
 ### Fixed
 
+- File sync (`^s`): the progress bar finished at 0% instead of 100%, and the
+  transferred-bytes / speed / ETA readouts stayed empty. `_PROGRESS_RE` only
+  accepted a bare size unit (`41.94M`), but `build_transfer_cmd` always passes
+  `-h` and rsync's human formatter prints two-character units — `32.8KB`,
+  `1.05MB`, `1.53GB` — with a trailing `B` on the no-`-h` raw form (`4,096B`).
+  No real progress sample matched, so `parse_progress` returned `None` for
+  every line, `xfr#` never advanced `done`, and the bar sat at zero until the
+  transfer ended. The size and speed units now accept every spelling rsync
+  prints (including `kB`/`KB` for speed and exabyte), and a new `_rsync_number`
+  tells digit grouping from a decimal point by group width rather than by
+  locale, so `4,096B` is 4096 bytes while `41,94M` is still 41.94 MB. Verified
+  against verbatim rsync 3.5.2 output; the previous tests used `10.00M`, a
+  spelling real rsync never emits, which is why they passed while the bar
+  stayed at 0%.
 - File sync (`^s`): transfer progress was not displayed live. The status box
   and progress bar only updated once rsync exited — on the itemize-only path
   (old rsync without `--info=progress2`, or before the remote version probe

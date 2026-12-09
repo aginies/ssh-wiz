@@ -1688,6 +1688,60 @@ class FileSyncParserTest(unittest.TestCase):
         self.assertIsNone(shw.parse_progress(">f+++++++++ a.bin"))
         self.assertIsNone(shw.parse_progress(""))
 
+    def test_parse_progress_real_rsync_units(self):
+        """Regression: real rsync 3.5.2 progress2 lines must parse.
+
+        The unit spellings above are the ones rsync's human_readable() actually
+        prints. build_transfer_cmd always passes -h, so the two-char 'KB'/'MB'
+        forms are the common case -- and the old regex only allowed a bare
+        'K'/'M', which silently matched nothing and left the bar at 0%.
+        """
+        # captured verbatim from rsync 3.5.2 with -h
+        for line, want_bytes, want_pct, want_xfr in [
+            ("          32.8KB   0%       0B/s    0:00:00  ", 32800, 0, None),
+            ("           262KB   0%    212KB/s    0:03:16  ", 262000, 0, None),
+            ("          1.18MB   2%    205KB/s    0:03:18  ", 1180000, 2, None),
+            ("          1.05MB  50%    65.5MB/s    0:00:00  ", 1050000, 50, None),
+            ("          4.10KB 100%       0B/s    0:00:00  ", 4100, 100, None),
+            ("          1.53GB  99%   1.36GB/s    0:00:01  "
+             "(xfr#2, to-chk=2/5)", 1530000000, 99, 2),
+            ("          98.3KB  33%     967MB/s    0:00:00  "
+             "(xfr#1, to-chk=4/5)", 98300, 33, 1),
+        ]:
+            with self.subTest(line=line):
+                got = shw.parse_progress(line)
+                self.assertIsNotNone(got, f"unparsed: {line!r}")
+                self.assertEqual(got[0], want_bytes)
+                self.assertEqual(got[1], want_pct)
+                self.assertEqual(got[4], want_xfr)
+        # without -h rsync prints raw bytes with a trailing 'B' and grouping
+        for line, want in [("          4,096B 100%       0B/s    0:00:00  "
+                            "(xfr#1, to-chk=0/1)", 4096),
+                           ("      1,000,000B 100%     1.00MB/s    0:00:00  "
+                            "(xfr#1, to-chk=0/1)", 1000000)]:
+            with self.subTest(line=line):
+                got = shw.parse_progress(line)
+                self.assertIsNotNone(got, f"unparsed: {line!r}")
+                self.assertEqual(got[0], want)
+
+    def test_parse_progress_unit_and_separator_table(self):
+        """Every unit rsync prints, plus grouping-vs-decimal disambiguation."""
+        for unit, mult in [("B", 1), ("K", 1000), ("KB", 1000), ("M", 10**6),
+                           ("MB", 10**6), ("G", 10**9), ("GB", 10**9),
+                           ("T", 10**12), ("TB", 10**12), ("P", 10**15),
+                           ("PB", 10**15), ("E", 10**18), ("EB", 10**18)]:
+            self.assertEqual(shw._parse_rsync_size("1", unit), mult, unit)
+        # speed units keep both 'kB' and 'KB' spellings
+        for unit in ("B", "kB", "KB", "MB", "GB", "TB", "PB", "EB"):
+            self.assertIn(unit, shw._SPEED_MULT, unit)
+        # a 3-digit group is thousands grouping; otherwise it is a decimal point
+        self.assertEqual(shw._rsync_number("4,096"), 4096.0)
+        self.assertEqual(shw._rsync_number("1,000,000"), 1000000.0)
+        self.assertEqual(shw._rsync_number("42.621.440"), 42621440.0)
+        self.assertEqual(shw._rsync_number("41,94"), 41.94)   # de_DE decimal
+        self.assertEqual(shw._rsync_number("1.05"), 1.05)
+        self.assertEqual(shw._rsync_number("262"), 262.0)
+
     def test_fmt_eta(self):
         self.assertEqual(shw.fmt_eta(0), "0s")
         self.assertEqual(shw.fmt_eta(45), "45s")
@@ -2535,24 +2589,37 @@ class FileSyncTuiTest(TempPathsTestCase, unittest.IsolatedAsyncioTestCase):
         # rsync is still running, not only after it exits. The worker feeds
         # the screen via a UI-thread timer; this test uses a proc that emits
         # one chunk then stalls, letting us check mid-transfer state.
+        #
+        # The samples are verbatim rsync 3.5.2 output (with -h, which
+        # build_transfer_cmd always passes): two-char 'KB'/'MB' units. An
+        # earlier version of this test used '10.00M', a spelling real rsync
+        # never prints, so it passed while the live bar stayed at 0%.
         self.write_hosts()
         app = shw.SSHWiz()
 
         # first chunk: one itemize line + partial progress2 update
         mid_out = (
             ">f+++++++++ a.bin\n"
-            "     10.00M  50%    1.00MB/s    0:00:01 (xfr#1, to-chk=1/2)\r"
+            "          10.5MB  50%    1.00MB/s    0:00:01 "
+            "(xfr#1, to-chk=1/2)\r"
+        ).encode()
+        # final chunk: last sample plus the itemize line for b.bin
+        end_out = (
+            "          21.0MB 100%       0B/s    0:00:00 "
+            "(xfr#2, to-chk=0/2)\r\n"
+            ">f+++++++++ b.bin\n"
         ).encode()
 
         class _SlowProc:
-            """Rsync proc: yields one chunk, then stalls until killed."""
+            """Rsync proc: yields the mid chunk, stalls until released, then
+            yields the final chunk and EOF. The stall is what lets the test
+            inspect mid-transfer state."""
 
             returncode = None
             stdin = None
 
             def __init__(self):
-                self._chunks = [mid_out]
-                self._it = iter(self._chunks)
+                self._stage = 0
                 self._released = asyncio.Event()
                 self.stderr = _FakeStream(b"")
 
@@ -2561,17 +2628,17 @@ class FileSyncTuiTest(TempPathsTestCase, unittest.IsolatedAsyncioTestCase):
                 return self
 
             async def read(self, n=-1):
-                try:
-                    return next(self._it)
-                except StopIteration:
-                    await self._released.wait()
-                    return b""
+                self._stage += 1
+                if self._stage == 1:
+                    return mid_out
+                await self._released.wait()
+                return end_out if self._stage == 2 else b""
 
             async def __anext__(self):
-                try:
-                    return next(self._it)
-                except StopIteration:
+                chunk = await self.read()
+                if not chunk:
                     raise StopAsyncIteration
+                return chunk
 
             def __aiter__(self):
                 return self
@@ -2581,7 +2648,7 @@ class FileSyncTuiTest(TempPathsTestCase, unittest.IsolatedAsyncioTestCase):
                 return 0
 
             async def communicate(self):
-                return (mid_out, b"")
+                return (mid_out + end_out, b"")
 
             def kill(self):
                 self._released.set()
@@ -2636,6 +2703,13 @@ class FileSyncTuiTest(TempPathsTestCase, unittest.IsolatedAsyncioTestCase):
                     app.screen.query_one("#sync-status", shw.Static).render()
                 )
                 self.assertIn("done", status)
+                # regression: the bar must reach 100%, not sit at 0%. It is
+                # driven by rsync's xfr# counter, so a unit spelling the
+                # progress regex does not accept leaves it stranded at zero.
+                bar = app.screen.query_one("#sync-progress", shw.ProgressBar)
+                self.assertEqual(app.screen._pct, 100)
+                self.assertEqual(bar.total, 2)
+                self.assertEqual(bar.progress, 2)
 
     async def test_status_capped_but_counts_complete(self):
         # Thousands of files: the status box keeps only the last
